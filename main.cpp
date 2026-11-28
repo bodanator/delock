@@ -23,6 +23,35 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
 
+static std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), NULL, 0);
+    std::wstring w(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
+    std::string s(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, NULL, NULL);
+    return s;
+}
+
+static bool HasRtl(const std::wstring& s) {
+    for (wchar_t c : s) {
+        if ((c >= 0x0590 && c <= 0x05FF) ||
+            (c >= 0x0600 && c <= 0x06FF) ||
+            (c >= 0x0750 && c <= 0x077F) ||
+            (c >= 0x08A0 && c <= 0x08FF) ||
+            (c >= 0xFB50 && c <= 0xFDFF) ||
+            (c >= 0xFE70 && c <= 0xFEFF))
+            return true;
+    }
+    return false;
+}
+
 static void AutoScrollToBottom();
 static void SendToAI(const std::string& imageB64 = "");
 
@@ -207,9 +236,9 @@ static std::string MakeClassName() {
 enum Role { R_USER, R_AI, R_SYS };
 
 struct Msg {
-    Role        role;
-    std::string text;
-    int         measuredH;
+    Role         role;
+    std::wstring text;
+    int          measuredH;
 };
 
 static HWND              g_hWnd       = NULL;
@@ -223,12 +252,12 @@ static bool              g_vis        = false;
 static int               g_scrollY    = 0;
 static int               g_contentH   = 0;
 static std::string       g_apiKey;
-static std::string       g_model      = "sol-6.1";
-static std::string       g_pendReply;
+static std::string       g_model      = "gpt-4o";
+static std::wstring      g_pendReply;
 static bool              g_thinking   = false;
 static std::vector<Msg>  g_msgs;
 static std::mutex        g_mtx;
-static std::string       g_inputBuf;
+static std::wstring      g_inputBuf;
 static int               g_inputPos   = 0;
 static bool              g_cursorOn   = true;
 static HHOOK             g_hookKb     = NULL;
@@ -305,7 +334,7 @@ static void LoadCfg() {
     GetPrivateProfileStringA("api", "key", "", v, sizeof(v), ini.c_str());
     if (v[0]) g_apiKey = v;
 
-    GetPrivateProfileStringA("api", "model", "sol-6.1", v, sizeof(v), ini.c_str());
+    GetPrivateProfileStringA("api", "model", "gpt-4o", v, sizeof(v), ini.c_str());
     if (v[0]) g_model = v;
 
     if (g_apiKey.empty()) {
@@ -367,6 +396,50 @@ static std::string JExtract(const std::string& j, const char* k) {
             case 'n':  r += '\n'; break;
             case 'r':  r += '\r'; break;
             case 't':  r += '\t'; break;
+            case 'u': {
+                if (i + 4 < j.size()) {
+                    unsigned int cp = 0;
+                    for (int m = 1; m <= 4; m++) {
+                        char ch = j[i + m];
+                        cp <<= 4;
+                        if (ch >= '0' && ch <= '9') cp |= ch - '0';
+                        else if (ch >= 'a' && ch <= 'f') cp |= ch - 'a' + 10;
+                        else if (ch >= 'A' && ch <= 'F') cp |= ch - 'A' + 10;
+                    }
+                    i += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && (i + 6) < j.size()
+                        && j[i + 1] == '\\' && j[i + 2] == 'u') {
+                        unsigned int lo = 0;
+                        for (int m = 3; m <= 6; m++) {
+                            char ch = j[i + m];
+                            lo <<= 4;
+                            if (ch >= '0' && ch <= '9') lo |= ch - '0';
+                            else if (ch >= 'a' && ch <= 'f') lo |= ch - 'a' + 10;
+                            else if (ch >= 'A' && ch <= 'F') lo |= ch - 'A' + 10;
+                        }
+                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            i += 6;
+                        }
+                    }
+                    if (cp < 0x80) {
+                        r += (char)cp;
+                    } else if (cp < 0x800) {
+                        r += (char)(0xC0 | (cp >> 6));
+                        r += (char)(0x80 | (cp & 0x3F));
+                    } else if (cp < 0x10000) {
+                        r += (char)(0xE0 | (cp >> 12));
+                        r += (char)(0x80 | ((cp >> 6) & 0x3F));
+                        r += (char)(0x80 | (cp & 0x3F));
+                    } else {
+                        r += (char)(0xF0 | (cp >> 18));
+                        r += (char)(0x80 | ((cp >> 12) & 0x3F));
+                        r += (char)(0x80 | ((cp >> 6) & 0x3F));
+                        r += (char)(0x80 | (cp & 0x3F));
+                    }
+                }
+                break;
+            }
             default:   r += j[i]; break;
             }
         } else if (j[i] == '"') break;
@@ -474,16 +547,17 @@ static std::string BuildPayload(const std::string& img) {
         auto& m = g_msgs[i];
         if (m.role == R_SYS) continue;
         const char* r = (m.role == R_USER) ? "user" : "assistant";
+        std::string utf8text = WideToUtf8(m.text);
 
         if (m.role == R_USER && !img.empty() && i == (int)g_msgs.size() - 1) {
             p += "{\"role\":\"user\",\"content\":[";
-            p += "{\"type\":\"text\",\"text\":\"" + JEsc(m.text) + "\"},";
+            p += "{\"type\":\"text\",\"text\":\"" + JEsc(utf8text) + "\"},";
             p += "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,";
             p += img;
             p += "\"}}]}";
         } else {
             p += "{\"role\":\"" + std::string(r) + "\",";
-            p += "\"content\":\"" + JEsc(m.text) + "\"}";
+            p += "\"content\":\"" + JEsc(utf8text) + "\"}";
         }
         if (i < (int)g_msgs.size() - 1) p += ",";
     }
@@ -543,7 +617,7 @@ struct WorkItem { HWND hw; std::string payload; };
 static DWORD WINAPI AIThread(LPVOID p) {
     WorkItem* w = (WorkItem*)p;
     std::string reply = CallAPI(w->payload);
-    { std::lock_guard<std::mutex> lk(g_mtx); g_pendReply = reply; }
+    { std::lock_guard<std::mutex> lk(g_mtx); g_pendReply = Utf8ToWide(reply); }
     PostMessage(w->hw, TIH_WM_AI_DONE, 0, 0);
     delete w;
     return 0;
@@ -553,7 +627,7 @@ static void SendToAI(const std::string& imageB64) {
     if (g_apiKey.empty()) {
         std::lock_guard<std::mutex> lk(g_mtx);
         g_msgs.push_back({ R_AI,
-            "No API key. Set OPENAI_API_KEY or add key= to [api] in config.ini", 0 });
+            L"No API key. Set OPENAI_API_KEY or add key= to [api] in config.ini", 0 });
         InvalidateRect(g_hWnd, NULL, TRUE);
         return;
     }
@@ -576,9 +650,9 @@ static void FillRoundRect(HDC hdc, int x, int y, int w, int h, int r, COLORREF c
     DeleteObject(pen);
 }
 
-static int MeasureWrap(HDC hdc, const char* text, int width) {
+static int MeasureWrap(HDC hdc, const wchar_t* text, int width, UINT flags = 0) {
     RECT rc = { 0, 0, width, 0 };
-    DrawTextA(hdc, text, -1, &rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    DrawTextW(hdc, text, -1, &rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | flags);
     return rc.bottom;
 }
 
@@ -662,19 +736,21 @@ static void Paint(HWND hw, HDC hdc) {
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         for (auto& m : g_msgs) {
+            UINT rtl = HasRtl(m.text) ? (DT_RIGHT | DT_RTLREADING) : 0;
+
             if (m.role == R_SYS) {
                 SetTextColor(hdc, C_TEXT_DIM);
                 SelectObject(hdc, g_fSmall);
-                int th = MeasureWrap(hdc, m.text.c_str(), chatW - 40);
+                int th = MeasureWrap(hdc, m.text.c_str(), chatW - 40, rtl);
                 if (y + th + 16 > chatTop - 50 && y < chatBot + 50) {
                     RECT tr = { PAD + 20, y + 4, PAD + chatW - 20, y + 4 + th };
-                    DrawTextA(hdc, m.text.c_str(), -1, &tr, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+                    DrawTextW(hdc, m.text.c_str(), -1, &tr, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | rtl);
                 }
                 m.measuredH = th + 16;
                 SelectObject(hdc, g_fBody);
             }
             else if (m.role == R_USER) {
-                int th = MeasureWrap(hdc, m.text.c_str(), bubbleW - 24);
+                int th = MeasureWrap(hdc, m.text.c_str(), bubbleW - 24, rtl);
                 int bH = th + 16;
                 int bW = (std::min)(bubbleW, chatW - 40);
                 int bX = w - PAD - SCROLLBAR_W - 8 - bW;
@@ -682,12 +758,12 @@ static void Paint(HWND hw, HDC hdc) {
                     FillRoundRect(hdc, bX, y, bW, bH, BUBBLE_RAD, C_BG_USER);
                     SetTextColor(hdc, C_TEXT_USER);
                     RECT tr = { bX + 12, y + 8, bX + bW - 12, y + 8 + th };
-                    DrawTextA(hdc, m.text.c_str(), -1, &tr, DT_WORDBREAK | DT_NOPREFIX);
+                    DrawTextW(hdc, m.text.c_str(), -1, &tr, DT_WORDBREAK | DT_NOPREFIX | rtl);
                 }
                 m.measuredH = bH + MSG_PAD;
             }
             else {
-                int th = MeasureWrap(hdc, m.text.c_str(), bubbleW - 24);
+                int th = MeasureWrap(hdc, m.text.c_str(), bubbleW - 24, rtl);
                 int bH = th + 16;
                 int bX = PAD + 4;
                 int bW = (std::min)(bubbleW, chatW - 20);
@@ -695,7 +771,7 @@ static void Paint(HWND hw, HDC hdc) {
                     FillRoundRect(hdc, bX, y + 2, 3, bH - 4, 2, C_ACCENT);
                     SetTextColor(hdc, C_TEXT_AI);
                     RECT tr = { bX + 14, y + 8, bX + bW - 12, y + 8 + th };
-                    DrawTextA(hdc, m.text.c_str(), -1, &tr, DT_WORDBREAK | DT_NOPREFIX);
+                    DrawTextW(hdc, m.text.c_str(), -1, &tr, DT_WORDBREAK | DT_NOPREFIX | rtl);
                 }
                 m.measuredH = bH + MSG_PAD;
             }
@@ -824,12 +900,12 @@ static void Paint(HWND hw, HDC hdc) {
         } else {
             SetTextColor(hdc, C_TEXT_MAIN);
             RECT tr = { editL, editY, editR, editY + editH };
-            DrawTextA(hdc, g_inputBuf.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+            DrawTextW(hdc, g_inputBuf.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
         }
         if (g_vis && g_cursorOn) {
             SIZE sz = {};
-            std::string before = g_inputBuf.substr(0, g_inputPos);
-            GetTextExtentPoint32A(hdc, before.c_str(), (int)before.size(), &sz);
+            std::wstring before = g_inputBuf.substr(0, g_inputPos);
+            GetTextExtentPoint32W(hdc, before.c_str(), (int)before.size(), &sz);
             int cx = editL + sz.cx;
             int cy1 = editY + 6, cy2 = editY + editH - 6;
             HPEN cp = CreatePen(PS_SOLID, 1, C_TEXT_MAIN);
@@ -851,35 +927,6 @@ static void Paint(HWND hw, HDC hdc) {
     SelectObject(hdc, g_fBody);
     RECT arrowRc = { sendX, sendY, sendX + sendSz, sendY + sendSz };
     DrawTextW(hdc, L"\x2191", -1, &arrowRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-}
-
-static char VKToChar(UINT vk, bool shift) {
-    if (vk >= 'A' && vk <= 'Z') return shift ? (char)vk : (char)(vk + 32);
-    if (vk >= '0' && vk <= '9') {
-        if (!shift) return (char)vk;
-        static const char sh[] = ")!@#$%^&*(";
-        return sh[vk - '0'];
-    }
-    if (!shift) {
-        switch (vk) {
-            case VK_OEM_3: return '`'; case VK_OEM_1: return ';';
-            case VK_OEM_2: return '/'; case VK_OEM_4: return '[';
-            case VK_OEM_5: return '\\'; case VK_OEM_6: return ']';
-            case VK_OEM_7: return '\''; case VK_OEM_PLUS: return '=';
-            case VK_OEM_MINUS: return '-'; case VK_OEM_COMMA: return ',';
-            case VK_OEM_PERIOD: return '.'; case VK_SPACE: return ' ';
-        }
-    } else {
-        switch (vk) {
-            case VK_OEM_3: return '~'; case VK_OEM_1: return ':';
-            case VK_OEM_2: return '?'; case VK_OEM_4: return '{';
-            case VK_OEM_5: return '|'; case VK_OEM_6: return '}';
-            case VK_OEM_7: return '"'; case VK_OEM_PLUS: return '+';
-            case VK_OEM_MINUS: return '_'; case VK_OEM_COMMA: return '<';
-            case VK_OEM_PERIOD: return '>'; case VK_SPACE: return ' ';
-        }
-    }
-    return 0;
 }
 
 static LRESULT CALLBACK LLKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
@@ -960,13 +1007,13 @@ static LRESULT CALLBACK LLKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
 
     if (ctrl && vk == 'V') {
         if (OpenClipboard(NULL)) {
-            HANDLE h = GetClipboardData(CF_TEXT);
+            HANDLE h = GetClipboardData(CF_UNICODETEXT);
             if (h) {
-                char* txt = (char*)GlobalLock(h);
+                wchar_t* txt = (wchar_t*)GlobalLock(h);
                 if (txt) {
-                    std::string paste;
-                    for (char* p = txt; *p; p++) {
-                        if (*p >= 32 && *p < 127) paste += *p;
+                    std::wstring paste;
+                    for (wchar_t* p = txt; *p; p++) {
+                        if (*p >= 0x20 && *p != 0x7F) paste += *p;
                     }
                     g_inputBuf.insert(g_inputPos, paste);
                     g_inputPos += (int)paste.size();
@@ -982,12 +1029,37 @@ static LRESULT CALLBACK LLKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
 
     if (ctrl || alt) return CallNextHookEx(g_hookKb, nCode, wp, lp);
 
-    char c = VKToChar(vk, shift);
-    if (c) {
-        g_inputBuf.insert(g_inputPos, 1, c);
-        g_inputPos++;
-        InvalidateRect(g_hWnd, NULL, TRUE);
-        return 1;
+    {
+        BYTE keyState[256] = {};
+        keyState[VK_SHIFT]     = shift ? 0x80 : 0;
+        keyState[VK_LSHIFT]    = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) ? 0x80 : 0;
+        keyState[VK_RSHIFT]    = (GetAsyncKeyState(VK_RSHIFT) & 0x8000) ? 0x80 : 0;
+        keyState[VK_CONTROL]   = ctrl ? 0x80 : 0;
+        keyState[VK_LCONTROL]  = (GetAsyncKeyState(VK_LCONTROL) & 0x8000) ? 0x80 : 0;
+        keyState[VK_RCONTROL]  = (GetAsyncKeyState(VK_RCONTROL) & 0x8000) ? 0x80 : 0;
+        keyState[VK_MENU]      = alt ? 0x80 : 0;
+        keyState[VK_LMENU]     = (GetAsyncKeyState(VK_LMENU) & 0x8000) ? 0x80 : 0;
+        keyState[VK_RMENU]     = (GetAsyncKeyState(VK_RMENU) & 0x8000) ? 0x80 : 0;
+        keyState[VK_CAPITAL]   = GetKeyState(VK_CAPITAL) & 1;
+        keyState[VK_NUMLOCK]   = GetKeyState(VK_NUMLOCK) & 1;
+        keyState[vk]           = 0x80;
+
+        HWND fg = GetForegroundWindow();
+        DWORD tid = GetWindowThreadProcessId(fg, NULL);
+        HKL layout = GetKeyboardLayout(tid);
+
+        wchar_t buf[4] = {};
+        int result = ToUnicodeEx(vk, kb->scanCode, keyState, buf, 4, 0, layout);
+        if (result > 0) {
+            for (int i = 0; i < result; i++) {
+                if (buf[i] >= 0x20) {
+                    g_inputBuf.insert(g_inputPos, 1, buf[i]);
+                    g_inputPos++;
+                }
+            }
+            InvalidateRect(g_hWnd, NULL, TRUE);
+            return 1;
+        }
     }
 
     return 1;
@@ -1008,17 +1080,17 @@ static POINT g_dragPt = {};
 static void DoScan() {
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        std::string prompt = g_inputBuf.empty()
-            ? "What questions are shown on screen? Answer them."
+        std::wstring prompt = g_inputBuf.empty()
+            ? L"What questions are shown on screen? Answer them."
             : g_inputBuf;
-        g_msgs.push_back({ R_USER, "[Scan] " + prompt, 0 });
+        g_msgs.push_back({ R_USER, L"[Scan] " + prompt, 0 });
         g_inputBuf.clear();
         g_inputPos = 0;
     }
     std::string jpeg = CaptureScreen();
     if (jpeg.empty()) {
         std::lock_guard<std::mutex> lk(g_mtx);
-        g_msgs.push_back({ R_AI, "Screen capture failed.", 0 });
+        g_msgs.push_back({ R_AI, L"Screen capture failed.", 0 });
         InvalidateRect(g_hWnd, NULL, TRUE);
         return;
     }
@@ -1195,7 +1267,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case TIH_WM_SEND: {
-        std::string text;
+        std::wstring text;
         { std::lock_guard<std::mutex> lk(g_mtx);
           text = g_inputBuf;
           g_msgs.push_back({ R_USER, text, 0 });

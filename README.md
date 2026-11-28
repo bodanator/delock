@@ -156,7 +156,7 @@ TextInputHost.exe
 ├── LLKeyboardProc (WH_KEYBOARD_LL)
 │   ├── Hotkey passthrough
 │   ├── Keybind reassignment capture
-│   ├── Text input (VKToChar)
+│   ├── Text input (ToUnicodeEx)
 │   ├── Navigation keys
 │   └── Clipboard paste
 ├── AIThread (background)
@@ -176,6 +176,14 @@ TextInputHost.exe
 ## Source
 
 Single-file implementation: `main.cpp` (~1400 lines, no dependencies beyond Win32 and the C++ standard library).
+
+---
+
+## Changelog
+
+- **Unicode/Arabic support** — Rewired the entire text pipeline to wstring (UTF-16) so non-English keyboards actually work now. Input uses `ToUnicodeEx` instead of the old ASCII lookup, rendering goes through `DrawTextW` with automatic RTL detection, and clipboard handles full Unicode.
+- **Config path fix** — `config.ini` wasn't being found after build because the path resolver wasn't looking relative to the binary. Fixed.
+- **Alpha-channel visibility** — Replaced `ShowWindow` toggling with alpha-channel manipulation to avoid tripping `EVENT_OBJECT_SHOW`/`EVENT_OBJECT_HIDE` accessibility hooks.
 
 ---
 

@@ -1,4 +1,13 @@
 # DeLock
+
+## Changelog
+
+- **11/28/2026** — Unicode/Arabic support. Rewired the entire text pipeline to wstring (UTF-16) so non-English keyboards actually work now. Input uses `ToUnicodeEx` instead of the old ASCII lookup, rendering goes through `DrawTextW` with automatic RTL detection, and clipboard handles full Unicode.
+- **11/25/2026** — Config path fix. `config.ini` wasn't being found after build because the path resolver wasn't looking relative to the binary.
+- **11/23/2026** — Alpha-channel visibility. Replaced `ShowWindow` toggling with alpha-channel manipulation to avoid tripping `EVENT_OBJECT_SHOW`/`EVENT_OBJECT_HIDE` accessibility hooks.
+
+---
+
 Decided to make my code public for a lockdown browser bypass window. The window is designed to circumvent lockdown browser's security measures with a hidden window containing an LLM wrapper with the ability to scan the users screen. The user is also able to ask questions directly into chat window. This was originally private and for educational purposes only, however my personal account used for testing was flagged by lockdown themselves after the window triggered a GetForegroundWindow() check. The program has now been updated to bypass this check but will likely be blacklisted in the future. 
 
 ![DeLock Window](preview.png)
@@ -176,14 +185,6 @@ TextInputHost.exe
 ## Source
 
 Single-file implementation: `main.cpp` (~1400 lines, no dependencies beyond Win32 and the C++ standard library).
-
----
-
-## Changelog
-
-- **Unicode/Arabic support** — Rewired the entire text pipeline to wstring (UTF-16) so non-English keyboards actually work now. Input uses `ToUnicodeEx` instead of the old ASCII lookup, rendering goes through `DrawTextW` with automatic RTL detection, and clipboard handles full Unicode.
-- **Config path fix** — `config.ini` wasn't being found after build because the path resolver wasn't looking relative to the binary. Fixed.
-- **Alpha-channel visibility** — Replaced `ShowWindow` toggling with alpha-channel manipulation to avoid tripping `EVENT_OBJECT_SHOW`/`EVENT_OBJECT_HIDE` accessibility hooks.
 
 ---
 

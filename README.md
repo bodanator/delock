@@ -2,6 +2,7 @@
 
 ## Changelog
 
+- **11/29/2026** — Streaming, opacity, resize. API responses now stream token-by-token via SSE instead of blocking until complete. Settings panel (click `i`) has an opacity slider (15–100%) that persists to `config.ini`. Window is resizable by dragging the right/bottom edges; dimensions save automatically. All new settings live under `[window]` in `config.ini`.
 - **11/28/2026** — Unicode/Arabic support. Rewired the entire text pipeline to wstring (UTF-16) so non-English keyboards actually work now. Input uses `ToUnicodeEx` instead of the old ASCII lookup, rendering goes through `DrawTextW` with automatic RTL detection, and clipboard handles full Unicode.
 - **11/25/2026** — Config path fix. `config.ini` wasn't being found after build because the path resolver wasn't looking relative to the binary.
 - **11/23/2026** — Alpha-channel visibility. Replaced `ShowWindow` toggling with alpha-channel manipulation to avoid tripping `EVENT_OBJECT_SHOW`/`EVENT_OBJECT_HIDE` accessibility hooks.

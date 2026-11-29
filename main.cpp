@@ -61,6 +61,7 @@ static void SendToAI(const std::string& imageB64 = "");
 #define TIH_SCAN_ID     0xA1F3
 #define TIH_WM_AI_DONE  (WM_APP + 50)
 #define TIH_WM_AI_ERR   (WM_APP + 51)
+#define TIH_WM_AI_CHUNK (WM_APP + 52)
 #define TIH_WM_SEND     (WM_APP + 60)
 
 struct KeyBind {
@@ -193,6 +194,17 @@ static void SaveKeybinds() {
     }
 }
 
+static void SaveWindowSettings() {
+    if (g_iniPath.empty()) return;
+    char buf[32];
+    wsprintfA(buf, "%d", g_width);
+    WritePrivateProfileStringA("window", "width", buf, g_iniPath.c_str());
+    wsprintfA(buf, "%d", g_height);
+    WritePrivateProfileStringA("window", "height", buf, g_iniPath.c_str());
+    wsprintfA(buf, "%d", g_opacity);
+    WritePrivateProfileStringA("window", "opacity", buf, g_iniPath.c_str());
+}
+
 static const COLORREF C_BG_MAIN     = RGB(33, 33, 33);
 static const COLORREF C_BG_SIDEBAR  = RGB(23, 23, 23);
 static const COLORREF C_BG_INPUT    = RGB(47, 47, 47);
@@ -262,8 +274,20 @@ static int               g_inputPos   = 0;
 static bool              g_cursorOn   = true;
 static HHOOK             g_hookKb     = NULL;
 
-static const int PW = 460;
-static const int PH = 620;
+static int g_width = 460;
+static int g_height = 620;
+static int g_opacity = 255;
+static bool g_opacityDrag = false;
+static bool g_streamActive = false;
+static bool g_resizing = false;
+static int g_resizeEdge = 0;
+static POINT g_resizeStart = {};
+static int g_resizeStartW = 0;
+static int g_resizeStartH = 0;
+static const int MIN_OPACITY = 38;
+static const int MAX_OPACITY = 255;
+static const int MIN_WIDTH = 300;
+static const int MIN_HEIGHT = 400;
 static const int TITLE_H = 44;
 static const int INPUT_H = 44;
 static const int PAD = 14;
@@ -282,7 +306,7 @@ static void UnregisterAllHotkeys() {
 }
 
 static void MakeVisible() {
-    SetLayeredWindowAttributes(g_hWnd, 0, 255, LWA_ALPHA);
+    SetLayeredWindowAttributes(g_hWnd, 0, (BYTE)g_opacity, LWA_ALPHA);
     SetWindowPos(g_hWnd, HWND_TOPMOST, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     g_vis = true;
@@ -355,6 +379,13 @@ static void LoadCfg() {
             if (vk) { g_binds[i].mod = mod; g_binds[i].vk = vk; }
         }
     }
+
+    int ww = GetPrivateProfileIntA("window", "width", 460, ini.c_str());
+    int wh = GetPrivateProfileIntA("window", "height", 620, ini.c_str());
+    int wo = GetPrivateProfileIntA("window", "opacity", 255, ini.c_str());
+    if (ww >= MIN_WIDTH && ww <= 2000) g_width = ww;
+    if (wh >= MIN_HEIGHT && wh <= 2000) g_height = wh;
+    if (wo >= MIN_OPACITY && wo <= MAX_OPACITY) g_opacity = wo;
 }
 
 static std::string JEsc(const std::string& s) {
@@ -496,7 +527,7 @@ static std::string CaptureScreen() {
     SelectObject(hMem, hBmp);
     BitBlt(hMem, 0, 0, w, h, hScr, 0, 0, SRCCOPY);
 
-    if (was) SetLayeredWindowAttributes(g_hWnd, 0, 255, LWA_ALPHA);
+    if (was) SetLayeredWindowAttributes(g_hWnd, 0, (BYTE)g_opacity, LWA_ALPHA);
 
     Gdiplus::Bitmap bmp(hBmp, NULL);
     CLSID jClsid;
@@ -561,7 +592,7 @@ static std::string BuildPayload(const std::string& img) {
         }
         if (i < (int)g_msgs.size() - 1) p += ",";
     }
-    p += "],\"max_completion_tokens\":2048}";
+    p += "],\"max_completion_tokens\":2048,\"stream\":true}";
     return p;
 }
 
@@ -616,9 +647,116 @@ struct WorkItem { HWND hw; std::string payload; };
 
 static DWORD WINAPI AIThread(LPVOID p) {
     WorkItem* w = (WorkItem*)p;
-    std::string reply = CallAPI(w->payload);
-    { std::lock_guard<std::mutex> lk(g_mtx); g_pendReply = Utf8ToWide(reply); }
-    PostMessage(w->hw, TIH_WM_AI_DONE, 0, 0);
+    HWND hw = w->hw;
+    std::string& payload = w->payload;
+
+    HINTERNET hS = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hS) {
+        { std::lock_guard<std::mutex> lk(g_mtx); g_pendReply = L"[Connection error]"; }
+        PostMessage(hw, TIH_WM_AI_DONE, 0, 0);
+        delete w; return 0;
+    }
+
+    HINTERNET hC = WinHttpConnect(hS, L"api.openai.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hC) {
+        WinHttpCloseHandle(hS);
+        { std::lock_guard<std::mutex> lk(g_mtx); g_pendReply = L"[Connection error]"; }
+        PostMessage(hw, TIH_WM_AI_DONE, 0, 0);
+        delete w; return 0;
+    }
+
+    HINTERNET hR = WinHttpOpenRequest(hC, L"POST", L"/v1/chat/completions",
+        NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!hR) {
+        WinHttpCloseHandle(hC); WinHttpCloseHandle(hS);
+        { std::lock_guard<std::mutex> lk(g_mtx); g_pendReply = L"[Request error]"; }
+        PostMessage(hw, TIH_WM_AI_DONE, 0, 0);
+        delete w; return 0;
+    }
+
+    std::wstring auth = L"Authorization: Bearer ";
+    for (char c : g_apiKey) auth += (wchar_t)c;
+    WinHttpAddRequestHeaders(hR, auth.c_str(), -1, WINHTTP_ADDREQ_FLAG_ADD);
+    WinHttpAddRequestHeaders(hR, L"Content-Type: application/json", -1, WINHTTP_ADDREQ_FLAG_ADD);
+
+    BOOL ok = WinHttpSendRequest(hR, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+        (LPVOID)payload.c_str(), (DWORD)payload.size(), (DWORD)payload.size(), 0);
+
+    if (!ok || !WinHttpReceiveResponse(hR, NULL)) {
+        WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS);
+        { std::lock_guard<std::mutex> lk(g_mtx); g_pendReply = L"[Request failed]"; }
+        PostMessage(hw, TIH_WM_AI_DONE, 0, 0);
+        delete w; return 0;
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    WinHttpQueryHeaders(hR, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+
+    if (statusCode != 200) {
+        std::string resp;
+        DWORD avail = 0;
+        while (WinHttpQueryDataAvailable(hR, &avail) && avail > 0) {
+            std::vector<char> buf(avail + 1, 0);
+            DWORD rd = 0;
+            WinHttpReadData(hR, buf.data(), avail, &rd);
+            resp.append(buf.data(), rd);
+        }
+        std::string err = JExtract(resp, "message");
+        if (err.empty()) err = "HTTP " + std::to_string(statusCode);
+        { std::lock_guard<std::mutex> lk(g_mtx); g_pendReply = Utf8ToWide("[Error: " + err + "]"); }
+        WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS);
+        PostMessage(hw, TIH_WM_AI_DONE, 0, 0);
+        delete w; return 0;
+    }
+
+    std::string buffer;
+    std::string accumulated;
+    bool done = false;
+    DWORD avail = 0;
+
+    while (!done && WinHttpQueryDataAvailable(hR, &avail) && avail > 0) {
+        std::vector<char> buf(avail + 1, 0);
+        DWORD rd = 0;
+        WinHttpReadData(hR, buf.data(), avail, &rd);
+        for (DWORD i = 0; i < rd; i++)
+            if (buf[i] != '\r') buffer += buf[i];
+
+        size_t pos = 0;
+        while (!done) {
+            size_t end = buffer.find("\n\n", pos);
+            if (end == std::string::npos) break;
+            std::string event = buffer.substr(pos, end - pos);
+            pos = end + 2;
+
+            size_t dp = event.find("data: ");
+            if (dp == std::string::npos) continue;
+            std::string json = event.substr(dp + 6);
+            if (json.find("[DONE]") != std::string::npos) { done = true; break; }
+
+            std::string content = JExtract(json, "content");
+            if (!content.empty()) {
+                accumulated += content;
+                { std::lock_guard<std::mutex> lk(g_mtx); g_pendReply = Utf8ToWide(accumulated); }
+                PostMessage(hw, TIH_WM_AI_CHUNK, 0, 0);
+            }
+        }
+        if (pos > 0) buffer = buffer.substr(pos);
+    }
+
+    if (accumulated.empty()) {
+        { std::lock_guard<std::mutex> lk(g_mtx);
+          if (g_pendReply.empty()) g_pendReply = L"[No response]"; }
+    } else {
+        { std::lock_guard<std::mutex> lk(g_mtx); g_pendReply = Utf8ToWide(accumulated); }
+    }
+
+    WinHttpCloseHandle(hR);
+    WinHttpCloseHandle(hC);
+    WinHttpCloseHandle(hS);
+    PostMessage(hw, TIH_WM_AI_DONE, 0, 0);
     delete w;
     return 0;
 }
@@ -815,8 +953,8 @@ static void Paint(HWND hw, HDC hdc) {
     }
 
     if (g_showBinds) {
-        int panelW = 320, rowH = 42;
-        int panelH = BIND_COUNT * rowH + 52;
+        int panelW = 320, rowH = 42, opacityRowH = 44;
+        int panelH = opacityRowH + BIND_COUNT * rowH + 62;
         int px = (w - panelW) / 2;
         int py = (chatTop + chatBot - panelH) / 2;
 
@@ -832,9 +970,55 @@ static void Paint(HWND hw, HDC hdc) {
         SelectObject(hdc, g_fBold);
         SetTextColor(hdc, C_TEXT_MAIN);
         RECT hdrRc = { px + 16, py + 10, px + panelW - 16, py + 38 };
-        DrawTextA(hdc, "Keybinds", -1, &hdrRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        DrawTextA(hdc, "Settings", -1, &hdrRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
 
-        int ry = py + 46;
+        {
+            int sliderY = py + 46;
+            int trackX = px + 90;
+            int trackW = panelW - 90 - 54;
+            int trackY = sliderY + opacityRowH / 2;
+            float ratio = (float)(g_opacity - MIN_OPACITY) / (float)(MAX_OPACITY - MIN_OPACITY);
+            int thumbX = trackX + (int)(ratio * trackW);
+
+            SelectObject(hdc, g_fBody);
+            SetTextColor(hdc, C_TEXT_MAIN);
+            RECT olr = { px + 16, sliderY, px + 90, sliderY + opacityRowH };
+            DrawTextA(hdc, "Opacity", -1, &olr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+
+            FillRoundRect(hdc, trackX, trackY - 2, trackW, 4, 2, RGB(55, 55, 55));
+            int filledW = thumbX - trackX;
+            if (filledW > 0)
+                FillRoundRect(hdc, trackX, trackY - 2, filledW, 4, 2, C_ACCENT);
+
+            int thumbR = 7;
+            HBRUSH tb = CreateSolidBrush(RGB(255, 255, 255));
+            HBRUSH otb = (HBRUSH)SelectObject(hdc, tb);
+            HPEN tp = CreatePen(PS_SOLID, 1, RGB(200, 200, 200));
+            HPEN otp = (HPEN)SelectObject(hdc, tp);
+            Ellipse(hdc, thumbX - thumbR, trackY - thumbR, thumbX + thumbR, trackY + thumbR);
+            SelectObject(hdc, otb); SelectObject(hdc, otp);
+            DeleteObject(tb); DeleteObject(tp);
+
+            int pct = (g_opacity * 100 + 127) / 255;
+            char pctStr[8];
+            wsprintfA(pctStr, "%d%%", pct);
+            SelectObject(hdc, g_fSmall);
+            SetTextColor(hdc, C_TEXT_DIM);
+            RECT pr = { trackX + trackW + 8, sliderY, px + panelW - 8, sliderY + opacityRowH };
+            DrawTextA(hdc, pctStr, -1, &pr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        }
+
+        {
+            int sepY = py + 46 + opacityRowH;
+            HPEN sp2 = CreatePen(PS_SOLID, 1, C_BORDER);
+            HPEN osp2 = (HPEN)SelectObject(hdc, sp2);
+            MoveToEx(hdc, px + 16, sepY, NULL);
+            LineTo(hdc, px + panelW - 16, sepY);
+            SelectObject(hdc, osp2);
+            DeleteObject(sp2);
+        }
+
+        int ry = py + 46 + opacityRowH + 8;
         for (int i = 0; i < BIND_COUNT; i++) {
             bool listening = (g_listenIdx == i);
             if (i > 0) {
@@ -1172,6 +1356,23 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         int x = LOWORD(lp), y = HIWORD(lp);
         RECT rc;
         GetClientRect(hw, &rc);
+
+        {
+            bool nearRight = (x > rc.right - 6);
+            bool nearBottom = (y > rc.bottom - 6);
+            if (nearRight || nearBottom) {
+                g_resizing = true;
+                g_resizeEdge = (nearRight ? 1 : 0) | (nearBottom ? 2 : 0);
+                POINT pt;
+                GetCursorPos(&pt);
+                g_resizeStart = pt;
+                g_resizeStartW = g_width;
+                g_resizeStartH = g_height;
+                SetCapture(hw);
+                return 0;
+            }
+        }
+
         int inputTop = rc.bottom - INPUT_H - PAD * 2;
 
         int dotRightX = rc.right - PAD - 12, dotGap = 20, dotHitR = 10;
@@ -1201,13 +1402,29 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_showBinds) {
             int chatTop = TITLE_H + 2;
             int chatBot = inputTop - 10;
-            int panelW = 320, rowH = 42;
-            int panelH = BIND_COUNT * rowH + 52;
+            int panelW = 320, rowH = 42, opacityRowH = 44;
+            int panelH = opacityRowH + BIND_COUNT * rowH + 62;
             int px = (rc.right - panelW) / 2;
             int py = (chatTop + chatBot - panelH) / 2;
 
-            if (x >= px && x <= px + panelW && y >= py + 46 && y <= py + panelH) {
-                int idx = (y - py - 46) / rowH;
+            int sliderY = py + 46;
+            int trackX = px + 90;
+            int trackW = panelW - 90 - 54;
+            if (y >= sliderY && y < sliderY + opacityRowH &&
+                x >= trackX - 10 && x <= trackX + trackW + 10) {
+                g_opacityDrag = true;
+                float r = (float)(x - trackX) / (float)trackW;
+                if (r < 0) r = 0; if (r > 1) r = 1;
+                g_opacity = MIN_OPACITY + (int)(r * (MAX_OPACITY - MIN_OPACITY));
+                SetLayeredWindowAttributes(g_hWnd, 0, (BYTE)g_opacity, LWA_ALPHA);
+                InvalidateRect(hw, NULL, TRUE);
+                SetCapture(hw);
+                return 0;
+            }
+
+            int keybindTop = py + 46 + opacityRowH + 8;
+            if (x >= px && x <= px + panelW && y >= keybindTop && y <= py + panelH) {
+                int idx = (y - keybindTop) / rowH;
                 if (idx >= 0 && idx < BIND_COUNT) {
                     g_listenIdx = idx;
                     InvalidateRect(hw, NULL, TRUE);
@@ -1254,15 +1471,74 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_MOUSEMOVE:
+        if (g_opacityDrag) {
+            RECT rc2;
+            GetClientRect(hw, &rc2);
+            int chatTop2 = TITLE_H + 2;
+            int inputTop2 = rc2.bottom - INPUT_H - PAD * 2;
+            int chatBot2 = inputTop2 - 10;
+            int panelW2 = 320, opacityRowH2 = 44;
+            int panelH2 = opacityRowH2 + BIND_COUNT * 42 + 62;
+            int px2 = (rc2.right - panelW2) / 2;
+            int py2 = (chatTop2 + chatBot2 - panelH2) / 2;
+            int trackX2 = px2 + 90;
+            int trackW2 = panelW2 - 90 - 54;
+            int mx = LOWORD(lp);
+            float r = (float)(mx - trackX2) / (float)trackW2;
+            if (r < 0) r = 0; if (r > 1) r = 1;
+            g_opacity = MIN_OPACITY + (int)(r * (MAX_OPACITY - MIN_OPACITY));
+            SetLayeredWindowAttributes(g_hWnd, 0, (BYTE)g_opacity, LWA_ALPHA);
+            InvalidateRect(hw, NULL, TRUE);
+            return 0;
+        }
+        if (g_resizing) {
+            POINT pt;
+            GetCursorPos(&pt);
+            int dx = pt.x - g_resizeStart.x;
+            int dy = pt.y - g_resizeStart.y;
+            int newW = g_resizeStartW;
+            int newH = g_resizeStartH;
+            if (g_resizeEdge & 1) newW = (std::max)(MIN_WIDTH, g_resizeStartW + dx);
+            if (g_resizeEdge & 2) newH = (std::max)(MIN_HEIGHT, g_resizeStartH + dy);
+            g_width = newW;
+            g_height = newH;
+            SetWindowPos(hw, NULL, 0, 0, newW, newH, SWP_NOMOVE | SWP_NOZORDER);
+            return 0;
+        }
         if (g_drag) {
             POINT pt;
             GetCursorPos(&pt);
             SetWindowPos(hw, NULL, pt.x - g_dragPt.x, pt.y - g_dragPt.y,
                 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+            return 0;
+        }
+        {
+            int mx = LOWORD(lp), my = HIWORD(lp);
+            RECT rc2;
+            GetClientRect(hw, &rc2);
+            bool nearR = (mx > rc2.right - 6 && my > TITLE_H);
+            bool nearB = (my > rc2.bottom - 6);
+            if (nearR && nearB) SetCursor(LoadCursor(NULL, IDC_SIZENWSE));
+            else if (nearR)     SetCursor(LoadCursor(NULL, IDC_SIZEWE));
+            else if (nearB)     SetCursor(LoadCursor(NULL, IDC_SIZENS));
+            else                SetCursor(LoadCursor(NULL, IDC_ARROW));
         }
         return 0;
 
     case WM_LBUTTONUP:
+        if (g_opacityDrag) {
+            g_opacityDrag = false;
+            ReleaseCapture();
+            SaveWindowSettings();
+            return 0;
+        }
+        if (g_resizing) {
+            g_resizing = false;
+            g_resizeEdge = 0;
+            ReleaseCapture();
+            SaveWindowSettings();
+            return 0;
+        }
         if (g_drag) { g_drag = false; ReleaseCapture(); }
         return 0;
 
@@ -1348,11 +1624,31 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
 
+    case TIH_WM_AI_CHUNK: {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        if (!g_streamActive) {
+            g_thinking = false;
+            g_streamActive = true;
+            g_msgs.push_back({ R_AI, g_pendReply, 0 });
+        } else if (!g_msgs.empty() && g_msgs.back().role == R_AI) {
+            g_msgs.back().text = g_pendReply;
+        }
+        AutoScrollToBottom();
+        InvalidateRect(hw, NULL, TRUE);
+        return 0;
+    }
+
     case TIH_WM_AI_DONE: {
         std::lock_guard<std::mutex> lk(g_mtx);
-        g_msgs.push_back({ R_AI, g_pendReply, 0 });
+        if (g_streamActive) {
+            if (!g_msgs.empty() && g_msgs.back().role == R_AI)
+                g_msgs.back().text = g_pendReply;
+        } else {
+            g_msgs.push_back({ R_AI, g_pendReply, 0 });
+        }
         g_pendReply.clear();
         g_thinking = false;
+        g_streamActive = false;
         AutoScrollToBottom();
         InvalidateRect(hw, NULL, TRUE);
         return 0;
@@ -1361,6 +1657,22 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE:
         InvalidateRect(hw, NULL, TRUE);
         return 0;
+
+    case WM_SETCURSOR: {
+        if (LOWORD(lp) == HTCLIENT) {
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hw, &pt);
+            RECT rc2;
+            GetClientRect(hw, &rc2);
+            bool nR = (pt.x > rc2.right - 6 && pt.y > TITLE_H);
+            bool nB = (pt.y > rc2.bottom - 6);
+            if (nR && nB) { SetCursor(LoadCursor(NULL, IDC_SIZENWSE)); return TRUE; }
+            if (nR)       { SetCursor(LoadCursor(NULL, IDC_SIZEWE));   return TRUE; }
+            if (nB)       { SetCursor(LoadCursor(NULL, IDC_SIZENS));   return TRUE; }
+        }
+        return DefWindowProc(hw, msg, wp, lp);
+    }
 
     case WM_ERASEBKGND:
         return 1;
@@ -1419,8 +1731,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
         cls.c_str(), "",
         WS_POPUP,
-        sx - PW - 20, (sy - PH) / 2,
-        PW, PH,
+        sx - g_width - 20, (sy - g_height) / 2,
+        g_width, g_height,
         NULL, NULL, hInst, NULL);
 
     SetLayeredWindowAttributes(g_hWnd, 0, 0, LWA_ALPHA);

@@ -1,6 +1,6 @@
 # DeLock
 
-Hardened for hostile exams: bare F-key binds, whole-process keyboard hook, corner panic fallback, capture synced to DWM, clipboard snapshot history, per-build class names, a self-restoring process watcher, and a --selftest that asserts the assumptions.
+> **WARNING:** Status is unknown — use at your own risk.
 
 ## Changelog
 
@@ -12,15 +12,11 @@ Hardened for hostile exams: bare F-key binds, whole-process keyboard hook, corne
 
 ---
 
-Decided to make my code public for a lockdown browser bypass window. The window is designed to circumvent lockdown browser's security measures with a hidden window containing an LLM wrapper with the ability to scan the users screen. The user is also able to ask questions directly into chat window. This was originally private and for educational purposes only, however my personal account used for testing was flagged by lockdown themselves after the window triggered a GetForegroundWindow() check. The program has now been updated to bypass this check but will likely be blacklisted in the future. 
-
 ![DeLock Window](preview.png)
 
-# Note
-This program requires an active OpenAI API key to function. It is currently set up to use 6.1 Luna as this model contains the best vision to performance to price ratio. You can configure the model at will within the Config file inside the main window folder.
+This program requires an active OpenAI API key to function. Configure the model in `config.ini`.
 
-# Feature List
-For the technically inclined I will provide a simple list of features the window has, as well as some of the bypasses I was able to implement during my time working on this. I may or may not release of the other details I discovered while working through lockdownbrowser binary. 
+## Feature List
 ### Zero Focus Architecture
 The window never becomes the foreground or active window. Built with `WS_EX_NOACTIVATE` — no application on the system will detect a focus change when the overlay is toggled. Input is captured through a low-level keyboard hook (`WH_KEYBOARD_LL`) that intercepts keystrokes system-wide without requiring window focus.
 
@@ -120,24 +116,9 @@ Uses `WS_EX_LAYERED` to ensure the entire window surface routes through DWM's la
 
 ---
 
-## What This Does Not Cover
+## Prebuilt Binary
 
-Honest limits, so nobody trusts it further than it goes:
-
-- **Kernel drivers.** LockDown Browser ships a `LockDownBrowserDriver`. Anything a driver inspects — loaded images, loaded modules inside the host process, ETW providers — is out of scope; the overlay is a separate process and cannot see or influence the driver.
-- **Network inspection.** Traffic goes straight to `api.openai.com` over TLS. A proxy that only allows known exam domains blocks it. There is no offline fallback.
-- **Process enumeration with full paths.** The name is disguised; the path (`C:\Users\you\Downloads\...`) is not.
-- **Virtual-machine checks.** If the exam shell refuses to run under a VM, that is unrelated to this overlay and this does not help.
-- **Behavioural detection.** Zero focus plus `WDA_EXCLUDEFROMCAPTURE` is unusual. A sufficiently motivated proctor can look for it, and this repo was already flagged once for tripping `GetForegroundWindow()`.
-- **Screenshots by the proctor.** `EXCLUDEFROMCAPTURE` means the overlay is in nobody's capture, including a proctor's desktop screenshot. It is invisible, not denied.
-- **Signing.** The binary is unsigned. SmartScreen may warn on first run.
-
-## Exam Day
-
-1. Build, then run `--selftest` and confirm exit code 0.
-2. Launch the overlay *before* joining the exam, so the hook and hotkeys are established before the exam shell takes the desktop.
-3. Confirm `F9` toggles before the clock starts.
-4. Keep a fallback ready: double-tap the very top-left 3px corner.
+A ready-to-run `TextInputHost.exe` is in the `release/` folder. Copy `config.ini` beside it, set your API key, and run.
 
 ---
 

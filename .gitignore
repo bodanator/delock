@@ -1,0 +1,10 @@
+﻿build/
+out/
+*.obj
+*.res
+*.pdb
+selftest.log
+
+# Tracked as a template, so this only covers a throwaway copy. Once you put a
+# real key in it, `git update-index --skip-worktree config.ini` keeps it local.
+config.ini

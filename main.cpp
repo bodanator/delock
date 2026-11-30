@@ -54,6 +54,18 @@ static bool HasRtl(const std::wstring& s) {
 
 static void AutoScrollToBottom();
 static void SendToAI(const std::string& imageB64 = "");
+static int  g_width   = 460;
+static int  g_height  = 620;
+static int  g_opacity = 255;
+static int  RunSelfTest(HWND hw);
+static void ToggleOverlay();
+static void ShowOverlay();
+static void InstallKeyHook();
+static void RemoveKeyHook();
+static void CheckCornerPanic();
+static void DoScan();
+static bool PasteFromHistory();
+static void RememberClipboard(HWND hw);
 
 #define TIH_HOTKEY_ID   0xA1F0
 #define TIH_KILL_ID     0xA1F1
@@ -72,10 +84,10 @@ struct KeyBind {
 };
 
 static KeyBind g_binds[] = {
-    { TIH_HOTKEY_ID, "Toggle Window",  MOD_CONTROL, VK_OEM_3 },
-    { TIH_SCAN_ID,   "Scan Screen",    MOD_CONTROL | MOD_SHIFT, 'S' },
-    { TIH_KILL_ID,   "Exit",           0, VK_END },
-    { TIH_NUKE_ID,   "Self-Destruct",  MOD_CONTROL | MOD_SHIFT, VK_END },
+    { TIH_HOTKEY_ID, "Toggle Window",  0, VK_F9  },
+    { TIH_SCAN_ID,   "Scan Screen",    0, VK_F10 },
+    { TIH_KILL_ID,   "Exit",           0, VK_F11 },
+    { TIH_NUKE_ID,   "Self-Destruct",  0, VK_F12 },
 };
 static const int BIND_COUNT = 4;
 static bool g_showBinds  = false;
@@ -232,16 +244,29 @@ static const COLORREF C_SCAN_BORDER = RGB(20, 160, 105);
 
 static DWORD GetSeed() {
     DWORD s = 0;
-    GetVolumeInformationA("C:\\", NULL, 0, &s, NULL, NULL, NULL, 0);
+    char root[4] = { 'C', ':', (char)92, 0 };
+    DWORD vol = 0;
+    GetVolumeInformationA(root, NULL, 0, &vol, NULL, NULL, NULL, 0);
+    s ^= vol * 2654435761u;
+    HKEY k;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        char guid[64] = {};
+        DWORD cb = sizeof(guid);
+        if (RegQueryValueExA(k, "MachineGuid", NULL, NULL, (LPBYTE)guid, &cb) == ERROR_SUCCESS)
+            for (char* p = guid; *p; p++) s = s * 33 + (BYTE)*p;
+        RegCloseKey(k);
+    }
+    s = s * 33 + GetCurrentProcessId();
+    s = s * 33 + (DWORD)__DATE__[4];
+    s = s * 33 + (DWORD)__TIME__[7];
     return s;
 }
 
 static std::string MakeClassName() {
     DWORD h = GetSeed();
-    const char* t = "TIHost";
-    for (const char* p = t; *p; p++) h = h * 31 + *p;
-    char b[32];
-    wsprintfA(b, "TI%08X", h);
+    for (const char* p = "TIHost"; *p; p++) h = h * 31 + *p;
+    char b[48];
+    sprintf_s(b, "Chrome_WidgetWin_%X", (h & 0xFFFFF) | 0x100000);
     return b;
 }
 
@@ -274,9 +299,6 @@ static int               g_inputPos   = 0;
 static bool              g_cursorOn   = true;
 static HHOOK             g_hookKb     = NULL;
 
-static int g_width = 460;
-static int g_height = 620;
-static int g_opacity = 255;
 static bool g_opacityDrag = false;
 static bool g_streamActive = false;
 static bool g_resizing = false;
@@ -319,6 +341,13 @@ static void MakeInvisible() {
     g_vis = false;
 }
 
+static void ToggleOverlay() {
+    if (g_vis) MakeInvisible();
+    else       MakeVisible();
+}
+
+static void ShowOverlay() { MakeVisible(); }
+
 typedef BOOL(WINAPI* pfnSWDA)(HWND, DWORD);
 typedef BOOL(WINAPI* pfnGWDA)(HWND, DWORD*);
 static pfnSWDA pSetWDA = nullptr;
@@ -335,6 +364,12 @@ static void ResolveAffinityAPI() {
 static void ApplyAffinity(HWND hw) {
     ResolveAffinityAPI();
     if (!pSetWDA) return;
+    // TIH_SHOWCAPTURE=1 keeps the window in captures; useful when working on
+    // the UI, since the whole point of the default is that it is invisible.
+    if (GetEnvironmentVariableA("TIH_SHOWCAPTURE", NULL, 0)) {
+        pSetWDA(hw, 0);
+        return;
+    }
     if (pSetWDA(hw, 0x00000011)) {
         if (pGetWDA) {
             DWORD cur = 0;
@@ -345,6 +380,151 @@ static void ApplyAffinity(HWND hw) {
     pSetWDA(hw, 0x00000001);
 }
 
+// WDA_EXCLUDEFROMCAPTURE means the compositor already leaves the overlay out of
+// every capture, so CaptureScreen does not have to fade first. WDA_MONITOR
+// (the pre-2004 fallback) still paints the window black on capture, so there we
+// fade. Re-assert affinity here: a DWM reset silently drops it.
+static bool ExcludeIsPassthrough() {
+    ApplyAffinity(g_hWnd);
+    if (!pGetWDA) return false;
+    DWORD cur = 0;
+    return pGetWDA(g_hWnd, &cur) && cur == 0x00000011;
+}
+
+static DWORD       g_watchPid  = 0;
+static std::string g_watchPath;
+static const char  Q = 34;
+
+static std::string OwnExePath() {
+    char b[MAX_PATH] = {};
+    GetModuleFileNameA(NULL, b, MAX_PATH);
+    return b;
+}
+
+static std::string Quoted(const std::string& s) {
+    return std::string(1, Q) + s + std::string(1, Q);
+}
+
+// Marker the watcher honours so a deliberate exit is not undone.
+static std::string ExitMarker(DWORD pid) {
+    char tmp[MAX_PATH] = {};
+    char out[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tmp);
+    wsprintfA(out, "%stih%lu.ok", tmp, pid);
+    return out;
+}
+
+static void SpawnShort(std::string cmd, const char* app) {
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessA(app, (LPSTR)cmd.c_str(), NULL, NULL, FALSE,
+            CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+// Survivability: a taskkill on this image, or anything that kills by name,
+// drops the overlay mid-exam. Keep a copy of the binary in %TEMP% under a random
+// name whose only job is to wait on our process handle and relaunch us. The
+// copy is not TextInputHost.exe, so a name-based kill or a process-name filter
+// misses it, and the relaunched command line carries no arguments.
+// Copies and markers are named th<pid>_... / tih<pid>.ok so a fresh instance can
+// tell which ones belong to a live overlay. Sweep the dead ones: killing both
+// processes by hand otherwise leaves the copy behind forever.
+static void SweepStale(DWORD keepA, DWORD keepB) {
+    char tmp[MAX_PATH] = {};
+    if (!GetTempPathA(MAX_PATH, tmp)) return;
+    WIN32_FIND_DATAA fd = {};
+    HANDLE f = FindFirstFileA((std::string(tmp) + "th*.exe").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        DWORD pid = (DWORD)strtoul(fd.cFileName + 2, NULL, 16);
+        if (pid == keepA || pid == keepB) continue;
+        HANDLE probe = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (probe) { CloseHandle(probe); continue; }
+        DeleteFileA((std::string(tmp) + fd.cFileName).c_str());
+        DeleteFileA((std::string(tmp) + "tih" + std::to_string(pid) + ".ok").c_str());
+    } while (FindNextFileA(f, &fd));
+    FindClose(f);
+}
+
+static void SpawnWatcher() {
+    SweepStale(GetCurrentProcessId(), g_watchPid);
+    char tmp[MAX_PATH] = {};
+    if (!GetTempPathA(MAX_PATH, tmp)) return;
+    char copy[MAX_PATH] = {};
+    wsprintfA(copy, "%sth%lX_%X.exe", tmp, GetCurrentProcessId(), GetSeed());
+    if (!CopyFileA(OwnExePath().c_str(), copy, FALSE)) return;
+    g_watchPath = copy;
+    std::string cmd = Quoted(g_watchPath) + " --watch " +
+        std::to_string(GetCurrentProcessId()) + " " + Quoted(OwnExePath());
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessA(copy, (LPSTR)cmd.c_str(), NULL, NULL, FALSE,
+            CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        g_watchPid = pi.dwProcessId;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        DeleteFileA(copy);
+        g_watchPath.clear();
+    }
+    DeleteFileA(ExitMarker(GetCurrentProcessId()).c_str());
+}
+
+// Graceful exit: mark the pid so a watcher that wins the race does not relaunch,
+// then kill it and drop the temp copy.
+static void StopWatcher() {
+    if (!g_watchPid) return;
+    std::string marker = ExitMarker(GetCurrentProcessId());
+    FILE* m = NULL;
+    if (fopen_s(&m, marker.c_str(), "w") == 0) fclose(m);
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, g_watchPid);
+    if (h) {
+        TerminateProcess(h, 0);
+        WaitForSingleObject(h, 1000);
+        CloseHandle(h);
+    }
+    g_watchPid = 0;
+    DeleteFileA(marker.c_str());
+    for (int i = 0; i < 20 && !g_watchPath.empty(); i++) {
+        if (DeleteFileA(g_watchPath.c_str())) g_watchPath.clear();
+        else Sleep(50);
+    }
+}
+// --watch <pid> <path>
+static int RunWatcherMode() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return 0;
+    if (argc < 4) { LocalFree(argv); return 0; }
+    DWORD parent = (DWORD)wcstoul(argv[2], NULL, 10);
+    std::string target = WideToUtf8(argv[3]);
+    LocalFree(argv);
+
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, parent);
+    if (!h) return 0;
+    WaitForSingleObject(h, INFINITE);
+    CloseHandle(h);
+
+    std::string marker = ExitMarker(parent);
+    bool graceful = GetFileAttributesA(marker.c_str()) != INVALID_FILE_ATTRIBUTES;
+    DeleteFileA(marker.c_str());
+
+    if (!graceful && !target.empty()) SpawnShort(Quoted(target), target.c_str());
+
+    SpawnShort("cmd /c ping -n 3 127.0.0.1 >nul & del /f /q " +
+        Quoted(OwnExePath()), NULL);
+    return 0;
+}
 static void LoadCfg() {
     char ep[MAX_PATH];
     GetModuleFileNameA(NULL, ep, MAX_PATH);
@@ -516,20 +696,38 @@ static bool GetJpegClsid(CLSID* pClsid) {
 }
 
 static std::string CaptureScreen() {
-    bool was = g_vis;
-    if (was) { SetLayeredWindowAttributes(g_hWnd, 0, 0, LWA_ALPHA); Sleep(60); }
+    // DwmFlush after each alpha change: Sleep(60) is not a synchronisation
+    // primitive and intermittently captured a half-faded overlay.
+    bool fade = g_vis && !ExcludeIsPassthrough();
+    if (fade) { SetLayeredWindowAttributes(g_hWnd, 0, 0, LWA_ALPHA); DwmFlush(); }
 
-    int w = GetSystemMetrics(SM_CXSCREEN);
-    int h = GetSystemMetrics(SM_CYSCREEN);
+    // Whole virtual desktop, not just the primary monitor.
+    int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     HDC hScr = GetDC(NULL);
     HDC hMem = CreateCompatibleDC(hScr);
     HBITMAP hBmp = CreateCompatibleBitmap(hScr, w, h);
     SelectObject(hMem, hBmp);
-    BitBlt(hMem, 0, 0, w, h, hScr, 0, 0, SRCCOPY);
+    BitBlt(hMem, 0, 0, w, h, hScr, x, y, SRCCOPY);
 
-    if (was) SetLayeredWindowAttributes(g_hWnd, 0, (BYTE)g_opacity, LWA_ALPHA);
+    if (fade) { SetLayeredWindowAttributes(g_hWnd, 0, (BYTE)g_opacity, LWA_ALPHA); DwmFlush(); }
 
-    Gdiplus::Bitmap bmp(hBmp, NULL);
+    // Downscale big desktops before encoding.
+    const int MAX_DIM = 1920;
+    Gdiplus::Bitmap src(hBmp, NULL);
+    Gdiplus::Bitmap* scaled = NULL;
+    Gdiplus::Bitmap* enc = &src;
+    if (w > MAX_DIM || h > MAX_DIM) {
+        double f = (double)MAX_DIM / (double)((std::max)(w, h));
+        scaled = new Gdiplus::Bitmap((int)(w * f), (int)(h * f), PixelFormat32bppRGB);
+        Gdiplus::Graphics g(scaled);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        g.DrawImage(&src, 0, 0, scaled->GetWidth(), scaled->GetHeight());
+        enc = scaled;
+    }
+    Gdiplus::Bitmap& bmp = *enc;
     CLSID jClsid;
     std::string result;
 
@@ -559,6 +757,7 @@ static std::string CaptureScreen() {
     }
 
     DeleteObject(hBmp);
+    delete scaled;
     DeleteDC(hMem);
     ReleaseDC(NULL, hScr);
     return result;
@@ -596,53 +795,6 @@ static std::string BuildPayload(const std::string& img) {
     return p;
 }
 
-static std::string CallAPI(const std::string& payload) {
-    HINTERNET hS = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hS) return "[Connection error]";
-
-    HINTERNET hC = WinHttpConnect(hS, L"api.openai.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hC) { WinHttpCloseHandle(hS); return "[Connection error]"; }
-
-    HINTERNET hR = WinHttpOpenRequest(hC, L"POST", L"/v1/chat/completions",
-        NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (!hR) { WinHttpCloseHandle(hC); WinHttpCloseHandle(hS); return "[Request error]"; }
-
-    std::wstring auth = L"Authorization: Bearer ";
-    for (char c : g_apiKey) auth += (wchar_t)c;
-    WinHttpAddRequestHeaders(hR, auth.c_str(), -1, WINHTTP_ADDREQ_FLAG_ADD);
-    WinHttpAddRequestHeaders(hR, L"Content-Type: application/json", -1, WINHTTP_ADDREQ_FLAG_ADD);
-
-    BOOL ok = WinHttpSendRequest(hR, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-        (LPVOID)payload.c_str(), (DWORD)payload.size(), (DWORD)payload.size(), 0);
-
-    std::string resp;
-    if (ok && WinHttpReceiveResponse(hR, NULL)) {
-        DWORD avail = 0;
-        while (WinHttpQueryDataAvailable(hR, &avail) && avail > 0) {
-            std::vector<char> buf(avail + 1, 0);
-            DWORD rd = 0;
-            WinHttpReadData(hR, buf.data(), avail, &rd);
-            resp.append(buf.data(), rd);
-        }
-    } else {
-        resp = "[Request failed]";
-    }
-
-    WinHttpCloseHandle(hR);
-    WinHttpCloseHandle(hC);
-    WinHttpCloseHandle(hS);
-
-    std::string content = JExtract(resp, "content");
-    if (content.empty()) {
-        std::string err = JExtract(resp, "message");
-        if (!err.empty()) return "[Error: " + err + "]";
-        if (resp.size() < 300) return "[" + resp + "]";
-        return "[Parse error]";
-    }
-    return content;
-}
-
 struct WorkItem { HWND hw; std::string payload; };
 
 static DWORD WINAPI AIThread(LPVOID p) {
@@ -677,11 +829,11 @@ static DWORD WINAPI AIThread(LPVOID p) {
 
     std::wstring auth = L"Authorization: Bearer ";
     for (char c : g_apiKey) auth += (wchar_t)c;
-    WinHttpAddRequestHeaders(hR, auth.c_str(), -1, WINHTTP_ADDREQ_FLAG_ADD);
-    WinHttpAddRequestHeaders(hR, L"Content-Type: application/json", -1, WINHTTP_ADDREQ_FLAG_ADD);
+    WinHttpAddRequestHeaders(hR, auth.c_str(), (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
+    WinHttpAddRequestHeaders(hR, L"Content-Type: application/json", (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
 
     BOOL ok = WinHttpSendRequest(hR, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-        (LPVOID)payload.c_str(), (DWORD)payload.size(), (DWORD)payload.size(), 0);
+        (LPVOID)payload.c_str(), (DWORD)payload.size(), (DWORD)payload.size(), NULL);
 
     if (!ok || !WinHttpReceiveResponse(hR, NULL)) {
         WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS);
@@ -923,11 +1075,11 @@ static void Paint(HWND hw, HDC hdc) {
         SelectObject(hdc, g_fSmall);
         int dotX = PAD + 18;
         DWORD tick = GetTickCount();
-        char dots[8] = "";
+        char dotBuf[8] = "";
         int nd = ((tick / 400) % 3) + 1;
-        for (int i = 0; i < nd; i++) dots[i] = '.';
-        dots[nd] = '\0';
-        std::string think = std::string("Thinking") + dots;
+        for (int i = 0; i < nd; i++) dotBuf[i] = '.';
+        dotBuf[nd] = '\0';
+        std::string think = std::string("Thinking") + dotBuf;
         RECT tr = { dotX, y + 4, dotX + 200, y + 24 };
         DrawTextA(hdc, think.c_str(), -1, &tr, DT_SINGLELINE | DT_NOPREFIX);
         g_contentH += 28;
@@ -1114,7 +1266,7 @@ static void Paint(HWND hw, HDC hdc) {
 }
 
 static LRESULT CALLBACK LLKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
-    if (nCode != HC_ACTION || !g_vis)
+    if (nCode != HC_ACTION)
         return CallNextHookEx(g_hookKb, nCode, wp, lp);
 
     KBDLLHOOKSTRUCT* kb = (KBDLLHOOKSTRUCT*)lp;
@@ -1131,8 +1283,12 @@ static LRESULT CALLBACK LLKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
     if (shift) hhMod |= MOD_SHIFT;
     if (alt)   hhMod |= MOD_ALT;
     for (int i = 0; i < BIND_COUNT; i++) {
-        if (g_binds[i].vk == vk && g_binds[i].mod == hhMod)
-            return CallNextHookEx(g_hookKb, nCode, wp, lp);
+        if (g_binds[i].vk == vk && g_binds[i].mod == hhMod) {
+            if (g_binds[i].id == TIH_HOTKEY_ID) ToggleOverlay();
+            else if (g_binds[i].id == TIH_SCAN_ID) { if (!g_thinking) DoScan(); }
+            else PostMessage(g_hWnd, WM_HOTKEY, g_binds[i].id, 0);
+            return 1;
+        }
     }
 
     if (g_showBinds && g_listenIdx >= 0) {
@@ -1155,6 +1311,7 @@ static LRESULT CALLBACK LLKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
     }
 
     if (g_showBinds) return 1;
+    if (!g_vis) return CallNextHookEx(g_hookKb, nCode, wp, lp);
 
     if (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU ||
         vk == VK_LCONTROL || vk == VK_RCONTROL ||
@@ -1190,23 +1347,7 @@ static LRESULT CALLBACK LLKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
     if (vk == VK_END && !ctrl && !shift) { g_inputPos = (int)g_inputBuf.size(); InvalidateRect(g_hWnd, NULL, TRUE); return 1; }
 
     if (ctrl && vk == 'V') {
-        if (OpenClipboard(NULL)) {
-            HANDLE h = GetClipboardData(CF_UNICODETEXT);
-            if (h) {
-                wchar_t* txt = (wchar_t*)GlobalLock(h);
-                if (txt) {
-                    std::wstring paste;
-                    for (wchar_t* p = txt; *p; p++) {
-                        if (*p >= 0x20 && *p != 0x7F) paste += *p;
-                    }
-                    g_inputBuf.insert(g_inputPos, paste);
-                    g_inputPos += (int)paste.size();
-                    GlobalUnlock(h);
-                }
-            }
-            CloseClipboard();
-            InvalidateRect(g_hWnd, NULL, TRUE);
-        }
+        PasteFromHistory();
         return 1;
     }
     if (ctrl && vk == 'A') { g_inputBuf.clear(); g_inputPos = 0; InvalidateRect(g_hWnd, NULL, TRUE); return 1; }
@@ -1258,8 +1399,94 @@ static void RemoveKeyHook() {
     if (g_hookKb) { UnhookWindowsHookEx(g_hookKb); g_hookKb = NULL; }
 }
 
+// --selftest: assert the environment properties the bypass depends on so every
+// result is reproducible per Windows build rather than assumed.
+int RunSelfTest(HWND hw) {
+    int fails = 0;
+    char exePath[MAX_PATH] = {};
+    GetModuleFileNameA(NULL, exePath, MAX_PATH);
+    char* sl = strrchr(exePath, 0x5C);
+    if (sl) *sl = 0;
+    char logPath[MAX_PATH];
+    wsprintfA(logPath, "%s%cselftest.log", exePath, 0x5C);
+    FILE* out = NULL;
+    fopen_s(&out, logPath, "w");
+    if (!out) return 1;
+    DWORD vol = 0;
+    char root[4] = { 0x43, 0x3A, 0x5C, 0 };
+    bool gotVol = GetVolumeInformationA(root, NULL, 0, &vol, NULL, NULL, NULL, 0) != 0;
+    fprintf(out, "volume serial readable: %s (0x%08X)\n", gotVol ? "yes" : "no", vol);
+    MakeVisible();
+    bool stole = GetForegroundWindow() == hw;
+    fprintf(out, "foreground == overlay while visible: %s\n", stole ? "YES (bad)" : "no (good)");
+    if (stole) fails++;
+    bool noact = (GetWindowLongW(hw, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0;
+    fprintf(out, "WS_EX_NOACTIVATE present: %s\n", noact ? "yes" : "NO (bad)");
+    if (!noact) fails++;
+    DWORD aff = 0;
+    bool gotAff = pGetWDA && pGetWDA(hw, &aff);
+    fprintf(out, "display affinity: 0x%X %s\n", aff, (gotAff && aff == WDA_EXCLUDEFROMCAPTURE) ? "(excluded, good)" : "(NOT excluded)");
+    if (!(gotAff && aff == WDA_EXCLUDEFROMCAPTURE)) fails++;
+    std::string shot = CaptureScreen();
+    fprintf(out, "capture while visible: %s\n", shot.empty() ? "FAILED" : "ok");
+    if (shot.empty()) fails++;
+    fprintf(out, "capture fade skipped (compositor passthrough): %s\n", ExcludeIsPassthrough() ? "yes (good)" : "no");
+    fprintf(out, "watcher copy present: %s\n", g_watchPath.empty() ? "NO (bad)" : "yes (good)");
+    if (g_watchPath.empty()) fails++;
+    fprintf(out, "\n%d check(s) failed\n", fails);
+    fclose(out);
+    return fails;
+}
+
 static bool g_drag = false;
 static POINT g_dragPt = {};
+
+// LockDownBrowser registers a clipboard format listener and empties the
+// clipboard on every update, so a bare GetClipboardData on Ctrl+V usually races
+// and loses. Snapshot whenever the clipboard changes and paste from history.
+static std::vector<std::wstring> g_clipHist;
+static const size_t CLIP_HIST_MAX = 10;
+
+static void RememberClipboard(HWND hw) {
+    if (!OpenClipboard(hw)) return;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const wchar_t* txt = (const wchar_t*)GlobalLock(h);
+        if (txt) {
+            std::wstring s;
+            for (const wchar_t* p = txt; *p; p++)
+                if (*p >= 0x20 && *p != 0x7F) s += *p;
+            GlobalUnlock(h);
+            if (!s.empty() && (g_clipHist.empty() || g_clipHist.front() != s)) {
+                g_clipHist.insert(g_clipHist.begin(), s);
+                if (g_clipHist.size() > CLIP_HIST_MAX) g_clipHist.pop_back();
+            }
+        }
+    }
+    CloseClipboard();
+}
+
+static bool PasteFromHistory() {
+    std::wstring got;
+    if (OpenClipboard(g_hWnd)) {
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (h) {
+            const wchar_t* txt = (const wchar_t*)GlobalLock(h);
+            if (txt) {
+                for (const wchar_t* p = txt; *p; p++)
+                    if (*p >= 0x20 && *p != 0x7F) got += *p;
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+    }
+    if (got.empty() && !g_clipHist.empty()) got = g_clipHist.front();
+    if (got.empty()) return false;
+    g_inputBuf.insert(g_inputPos, got);
+    g_inputPos += (int)got.size();
+    InvalidateRect(g_hWnd, NULL, TRUE);
+    return true;
+}
 
 static void DoScan() {
     {
@@ -1293,13 +1520,40 @@ static void AutoScrollToBottom() {
         g_scrollY = 0;
 }
 
+// Corner panic: park the cursor top-left and double-tap the left button. Polled
+// via GetAsyncKeyState, so it needs no focus, no hook and no keypass-though.
+static const int CORNER_PX = 3;
+static DWORD g_cornerLastTap = 0;
+
+static void CheckCornerPanic() {
+    POINT p;
+    if (!GetCursorPos(&p)) return;
+    // Low bit of GetAsyncKeyState latches "pressed since last poll", so a tap
+    // shorter than the timer interval is still seen.
+    if (!(GetAsyncKeyState(VK_LBUTTON) & 0x0001)) return;
+    if (p.x > CORNER_PX || p.y > CORNER_PX) return;
+
+    DWORD now = GetTickCount();
+    if (now - g_cornerLastTap < 700) {
+        g_cornerLastTap = 0;
+        ShowOverlay();
+    } else {
+        g_cornerLastTap = now;
+    }
+}
+
 static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
 
     case WM_CREATE: {
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hw, 20, &dark, sizeof(dark));
-        SetTimer(hw, 101, 530, NULL);
+        // 40 ms poll: a 120 ms interval merged both halves of a fast double-tap
+        // into one sample and the corner panic never fired. Blink gets its own,
+        // slower, timer.
+        SetTimer(hw, 101, 40, NULL);
+        SetTimer(hw, 102, 530, NULL);
+        AddClipboardFormatListener(hw);
         return 0;
     }
 
@@ -1331,7 +1585,8 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
-        if (wp == 101) {
+        if (wp == 101) CheckCornerPanic();
+        if (wp == 102) {
             g_cursorOn = !g_cursorOn;
             if (g_vis) InvalidateRect(hw, NULL, TRUE);
         }
@@ -1381,7 +1636,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             int cy = TITLE_H / 2;
             int dx = x - cx, dy = y - cy;
             if (dx * dx + dy * dy <= dotHitR * dotHitR) {
-                if (i >= 1) { MakeInvisible(); RemoveKeyHook(); }
+                if (i >= 1) MakeInvisible();
                 return 0;
             }
         }
@@ -1474,13 +1729,8 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_opacityDrag) {
             RECT rc2;
             GetClientRect(hw, &rc2);
-            int chatTop2 = TITLE_H + 2;
-            int inputTop2 = rc2.bottom - INPUT_H - PAD * 2;
-            int chatBot2 = inputTop2 - 10;
-            int panelW2 = 320, opacityRowH2 = 44;
-            int panelH2 = opacityRowH2 + BIND_COUNT * 42 + 62;
+            int panelW2 = 320;
             int px2 = (rc2.right - panelW2) / 2;
-            int py2 = (chatTop2 + chatBot2 - panelH2) / 2;
             int trackX2 = px2 + 90;
             int trackW2 = panelW2 - 90 - 54;
             int mx = LOWORD(lp);
@@ -1556,24 +1806,12 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_HOTKEY:
-        if (wp == TIH_HOTKEY_ID) {
-            if (!g_vis) {
-                MakeVisible();
-                InstallKeyHook();
-            } else {
-                MakeInvisible();
-                RemoveKeyHook();
-            }
-        }
-        if (wp == TIH_SCAN_ID) {
-            if (!g_vis) {
-                MakeVisible();
-                InstallKeyHook();
-            }
-            if (!g_thinking) DoScan();
-        }
+        if (wp == TIH_HOTKEY_ID) ToggleOverlay();
+        if (wp == TIH_SCAN_ID) { ShowOverlay(); if (!g_thinking) DoScan(); }
         if (wp == TIH_KILL_ID) {
-            RemoveKeyHook();
+            // Hook stays installed until the process dies; removing it here
+            // racing with ExitProcess only ever lost the cleanup.
+            StopWatcher();
             UnregisterAllHotkeys();
             ExitProcess(0);
         }
@@ -1588,37 +1826,30 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             std::string folder = (sl != std::string::npos) ? dir.substr(0, sl) : dir;
             std::string ini = folder + "\\config.ini";
 
-            std::string ps = "powershell.exe -NoP -W Hidden -C \"";
-            ps += "Start-Sleep 2;";
-            ps += "function S($p){";
-            ps +=   "if(!(Test-Path $p)){return};";
-            ps +=   "$z=(Get-Item $p).Length;";
-            ps +=   "if($z -lt 1){$z=1};";
-            ps +=   "$b=New-Object byte[] $z;";
-            ps +=   "[IO.File]::WriteAllBytes($p,$b);";
-            ps +=   "for($i=0;$i -lt $z;$i++){$b[$i]=0xFF};";
-            ps +=   "[IO.File]::WriteAllBytes($p,$b);";
-            ps +=   "(New-Object Random).NextBytes($b);";
-            ps +=   "[IO.File]::WriteAllBytes($p,$b);";
-            ps +=   "[IO.File]::WriteAllBytes($p,(New-Object byte[] 0));";
-            ps +=   "$n=Join-Path(Split-Path $p)([guid]::NewGuid().ToString());";
-            ps +=   "Rename-Item $p $n -Force;";
-            ps +=   "Remove-Item $n -Force";
-            ps += "};";
-            ps += "S '" + std::string(exePath) + "';";
-            ps += "S '" + ini + "';";
-            ps += "Remove-Item '" + folder + "' -Force -Recurse -ErrorAction SilentlyContinue";
-            ps += "\"";
+            // cmd only: powershell.exe on a command line is a giveaway, and it
+            // takes ~600 ms to spin up. fsutil zeroes the real bytes in place
+            // (a rename-then-delete would leave the originals in the freed
+            // cluster), three passes so a recovering tool sees no MZ header.
+            StopWatcher();
 
-            STARTUPINFOA si = {}; si.cb = sizeof(si);
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
-            PROCESS_INFORMATION pi = {};
-            CreateProcessA(NULL, (LPSTR)ps.c_str(), NULL, NULL, FALSE,
-                CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-
+            std::string files[2] = { std::string(exePath), ini };
+            std::string cmd = "cmd /c ping -n 3 127.0.0.1 >nul";
+            for (int i = 0; i < 2; i++) {
+                WIN32_FILE_ATTRIBUTE_DATA fa = {};
+                if (!GetFileAttributesExA(files[i].c_str(), GetFileExInfoStandard, &fa))
+                    continue;
+                std::string len = std::to_string(
+                    ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow);
+                for (int pass = 0; pass < 3; pass++)
+                    cmd += " & fsutil file setzerodata offset=0 length=" + len +
+                           " " + Quoted(files[i]);
+                char rnd[16];
+                wsprintfA(rnd, "%X%X", GetTickCount() ^ (DWORD)i, GetSeed());
+                std::string dead = folder + "\\" + rnd + ".tmp";
+                cmd += " & move /y " + Quoted(files[i]) + " " + Quoted(dead);
+            }
+            cmd += " & rd /s /q " + Quoted(folder);
+            SpawnShort(cmd, NULL);
             SecureZeroMemory(exePath, sizeof(exePath));
             ExitProcess(0);
         }
@@ -1677,6 +1908,10 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
 
+    case WM_CLIPBOARDUPDATE:
+        RememberClipboard(hw);
+        return 0;
+
     case WM_WINDOWPOSCHANGING: {
         WINDOWPOS* pos = (WINDOWPOS*)lp;
         if (pos->flags & SWP_HIDEWINDOW)
@@ -1695,6 +1930,19 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
+    bool selfTest = strstr(GetCommandLineA(), "--selftest") != NULL;
+    if (strstr(GetCommandLineA(), "--watch ") != NULL) return RunWatcherMode();
+
+    FILE* console = NULL;
+    if (selfTest) {
+        AllocConsole();
+        freopen_s(&console, "CONOUT$", "w", stdout);
+    }
+
+    // Per-monitor v2: without it the overlay blurs and hit-testing drifts on
+    // scaled displays.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
     Gdiplus::GdiplusStartupInput gsi;
     ULONG_PTR gdipTok;
     Gdiplus::GdiplusStartup(&gdipTok, &gsi, NULL);
@@ -1717,11 +1965,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
     WNDCLASSEXA wc = {};
     wc.cbSize        = sizeof(wc);
+    wc.style         = 0;
     wc.lpfnWndProc   = WndProc;
-    wc.hInstance      = hInst;
+    wc.cbClsExtra    = 0;
+    wc.cbWndExtra    = 0;
+    wc.hInstance     = hInst;
+    wc.hIcon         = NULL;
     wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = g_brBg;
+    wc.lpszMenuName  = NULL;
     wc.lpszClassName = cls.c_str();
+    wc.hIconSm       = NULL;
     RegisterClassExA(&wc);
 
     int sx = GetSystemMetrics(SM_CXSCREEN);
@@ -1738,6 +1992,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     SetLayeredWindowAttributes(g_hWnd, 0, 0, LWA_ALPHA);
     ShowWindow(g_hWnd, SW_SHOWNOACTIVATE);
     ApplyAffinity(g_hWnd);
+    InstallKeyHook();
 
     SetTimer(g_hWnd, 100, 3000, NULL);
 
@@ -1745,11 +2000,23 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
     g_vis = false;
 
+    SpawnWatcher();
+
     MSG msg;
+    if (selfTest) {
+        int fails = RunSelfTest(g_hWnd);
+        if (console) fflush(stdout);
+        Sleep(400);
+        StopWatcher();
+        return fails;
+    }
+
     while (GetMessageA(&msg, NULL, 0, 0)) {
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }
+
+    StopWatcher();
 
     RemoveKeyHook();
     UnregisterAllHotkeys();

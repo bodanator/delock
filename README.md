@@ -4,7 +4,8 @@
 
 ## Changelog
 
-- **11/29/2026** — Survivability pass. Bare F9–F12 binds replaced the chorded defaults (chords were getting eaten by exam shells), the low-level hook now lives for the whole process lifetime, a 3px top-left double-tap restores the window when hotkeys are dead, --selftest asserts every assumption below, the window class is derived per machine and per build, and a watcher copy relaunches the overlay if it is killed. Self-destruct no longer shells out to powershell.exe.
+- **11/30/2026** — Cleanup pass. Removed the watcher/relaunch mechanism (was spawning a temp copy of the binary that respawned the overlay on kill — overkill and left stale exes behind). Fixed thread handle leak in AI thread, duplicate keybind detection (rebinding now swaps instead of shadowing), mouse coord handling on multi-monitor, and exit cleanup path. Selftest updated to reflect watcher removal.
+- **11/29/2026** — Survivability pass. Bare F9–F12 binds replaced the chorded defaults (chords were getting eaten by exam shells), the low-level hook now lives for the whole process lifetime, a 3px top-left double-tap restores the window when hotkeys are dead, --selftest asserts every assumption below, the window class is derived per machine and per build. Self-destruct no longer shells out to powershell.exe.
 - **11/29/2026** — Streaming, opacity, resize. API responses now stream token-by-token via SSE instead of blocking until complete. Settings panel (click `i`) has an opacity slider (15–100%) that persists to `config.ini`. Window is resizable by dragging the right/bottom edges; dimensions save automatically. All new settings live under `[window]` in `config.ini`.
 - **11/28/2026** — Unicode/Arabic support. Rewired the entire text pipeline to wstring (UTF-16) so non-English keyboards actually work now. Input uses `ToUnicodeEx` instead of the old ASCII lookup, rendering goes through `DrawTextW` with automatic RTL detection, and clipboard handles full Unicode.
 - **11/25/2026** — Config path fix. `config.ini` wasn't being found after build because the path resolver wasn't looking relative to the binary.
@@ -42,12 +43,7 @@ The class name is `Chrome_WidgetWin_{hex}`, so it reads like a Chromium widget c
 ### Process Disguise
 The binary is `TextInputHost.exe`, matching a real Windows system process, with a `VERSIONINFO` block claiming Microsoft Corporation. Process enumeration scanners that compare names against a blocklist see an ordinary system component.
 
-The disguise has a cost worth knowing: the genuine `TextInputHost.exe` also runs on the machine (it backs the touch keyboard and clipboard flyout). Kill it by name and you get Windows' own copy. Kill by PID and you get the overlay — which is what the watcher below is for.
-
-### Survivability Watcher
-One `taskkill` mid-exam ends the overlay. On startup the process copies itself to `%TEMP%\th<pid>_<hex>.exe` and launches that copy with `--watch <pid> <path>`. The copy is not named `TextInputHost.exe`, so a name-based kill or a process-name filter misses it. It waits on the original process handle, relaunches the real binary unless the exit was deliberate, then deletes itself.
-
-Deliberate exits write `%TEMP%\tih<pid>.ok` first so `F11` and self-destruct are not undone. Startup sweeps copies whose owning PID is gone, so a hard kill of both processes leaves nothing behind.
+The disguise has a cost worth knowing: the genuine `TextInputHost.exe` also runs on the machine (it backs the touch keyboard and clipboard flyout). Kill it by name and you get Windows' own copy. Kill by PID and you get the overlay.
 
 ### Vision API
 Captures the entire screen as a compressed JPEG, base64-encodes it, and sends it to the OpenAI vision API. With `WDA_EXCLUDEFROMCAPTURE` the compositor already leaves the window out of the capture, so no fade is needed and the overlay stays on screen while the shot is taken. Only the older `WDA_MONITOR` fallback still fades to alpha 0 first, because that mode paints the window black instead of removing it. Both paths sync with `DwmFlush()` rather than a sleep, so a half-faded frame never reaches the model.
@@ -85,19 +81,16 @@ Hotkeys can fail: the hook is per-session and a new exam shell, a UAC prompt, or
 - display affinity reads back as `WDA_EXCLUDEFROMCAPTURE`
 - a capture while visible succeeds
 - the capture path treats exclusion as passthrough
-- the watcher copy exists
 
-Seven checks; all green on Windows 11 24H2 build 26100.
+Six checks; all green on Windows 11 24H2 build 26100.
 
 ### Self Destruct
 Triggered by hotkey:
-1. Writes the grace marker so the watcher does not relaunch
-2. Kills the watcher and removes its `%TEMP%` copy
-3. Zeroes the real bytes of the binary with `fsutil file setzerodata`, three passes
-4. Renames it to a random name, then repeats 3 and 4 for `config.ini`
-5. Removes the containing folder
+1. Zeroes the real bytes of the binary with `fsutil file setzerodata`, three passes
+2. Renames it to a random name, then repeats 1 and 2 for `config.ini`
+3. Removes the containing folder
 
-No `powershell.exe` on the command line any more — it took ~600 ms to spin up and its path is a giveaway in the process list. `fsutil` writes zeros over the actual clusters; renaming and deleting alone leaves the original `MZ` header intact in freed space for any recovery tool to find. The process exits immediately after spawning the shredder and wipes its own memory with `SecureZeroMemory` first.
+`fsutil` writes zeros over the actual clusters; renaming and deleting alone leaves the original `MZ` header intact in freed space for any recovery tool to find. The process exits immediately after spawning the shredder and wipes its own memory with `SecureZeroMemory` first.
 
 ### Keyboard Hook
 All text input is handled by a `WH_KEYBOARD_LL` hook — no Win32 edit control, no `WM_CHAR`, no focus required. The hook supports:
@@ -157,7 +150,7 @@ Run `TextInputHost.exe --selftest` after building and check the exit code before
 ### Linked Libraries
 - `gdiplus` — JPEG encoding for screen capture
 - `winhttp` — HTTPS API calls
-- `shell32` — `CommandLineToArgvW` for the watcher
+- `shell32` — shell utilities
 - `dwmapi` — DWM attributes and `DwmFlush`
 - `uxtheme` — theme support
 - `advapi32` — `MachineGuid` for the class-name seed
@@ -198,7 +191,6 @@ Set `TIH_SHOWCAPTURE=1` to disable the capture exclusion. Useful while working o
 ```
 TextInputHost.exe
 ├── WinMain
-│   ├── --watch mode dispatch (watcher copy)
 │   ├── Per-monitor v2 DPI
 │   ├── GDI+ init
 │   ├── Config loader (INI parser)
@@ -208,7 +200,6 @@ TextInputHost.exe
 │   ├── Alpha-channel initialization (starts invisible)
 │   ├── Display affinity application
 │   ├── Hook installed, hotkeys registered
-│   ├── Watcher spawned (temp copy, --watch <pid>)
 │   └── Message loop
 ├── WndProc
 │   ├── WM_PAINT → double-buffered Paint()
@@ -228,12 +219,8 @@ TextInputHost.exe
 │   └── Clipboard paste (from history)
 ├── CheckCornerPanic (40 ms timer)
 │   └── Top-left 3px double-tap → ShowOverlay
-├── RunWatcherMode (--watch)
-│   ├── Wait on parent handle
-│   ├── Relaunch unless grace marker
-│   └── Delete own temp copy
 ├── RunSelfTest (--selftest)
-│   └── Seven assertions, exit code = failures
+│   └── Six assertions, exit code = failures
 ├── AIThread (background)
 │   ├── BuildPayload (JSON construction)
 │   ├── CallAPI (WinHTTP POST, SSE stream)

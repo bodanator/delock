@@ -14,6 +14,7 @@
 #include <vector>
 #include <mutex>
 #include <algorithm>
+#include <windowsx.h>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -391,8 +392,6 @@ static bool ExcludeIsPassthrough() {
     return pGetWDA(g_hWnd, &cur) && cur == 0x00000011;
 }
 
-static DWORD       g_watchPid  = 0;
-static std::string g_watchPath;
 static const char  Q = 34;
 
 static std::string OwnExePath() {
@@ -403,15 +402,6 @@ static std::string OwnExePath() {
 
 static std::string Quoted(const std::string& s) {
     return std::string(1, Q) + s + std::string(1, Q);
-}
-
-// Marker the watcher honours so a deliberate exit is not undone.
-static std::string ExitMarker(DWORD pid) {
-    char tmp[MAX_PATH] = {};
-    char out[MAX_PATH] = {};
-    GetTempPathA(MAX_PATH, tmp);
-    wsprintfA(out, "%stih%lu.ok", tmp, pid);
-    return out;
 }
 
 static void SpawnShort(std::string cmd, const char* app) {
@@ -427,104 +417,6 @@ static void SpawnShort(std::string cmd, const char* app) {
     }
 }
 
-// Survivability: a taskkill on this image, or anything that kills by name,
-// drops the overlay mid-exam. Keep a copy of the binary in %TEMP% under a random
-// name whose only job is to wait on our process handle and relaunch us. The
-// copy is not TextInputHost.exe, so a name-based kill or a process-name filter
-// misses it, and the relaunched command line carries no arguments.
-// Copies and markers are named th<pid>_... / tih<pid>.ok so a fresh instance can
-// tell which ones belong to a live overlay. Sweep the dead ones: killing both
-// processes by hand otherwise leaves the copy behind forever.
-static void SweepStale(DWORD keepA, DWORD keepB) {
-    char tmp[MAX_PATH] = {};
-    if (!GetTempPathA(MAX_PATH, tmp)) return;
-    WIN32_FIND_DATAA fd = {};
-    HANDLE f = FindFirstFileA((std::string(tmp) + "th*.exe").c_str(), &fd);
-    if (f == INVALID_HANDLE_VALUE) return;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        DWORD pid = (DWORD)strtoul(fd.cFileName + 2, NULL, 16);
-        if (pid == keepA || pid == keepB) continue;
-        HANDLE probe = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (probe) { CloseHandle(probe); continue; }
-        DeleteFileA((std::string(tmp) + fd.cFileName).c_str());
-        DeleteFileA((std::string(tmp) + "tih" + std::to_string(pid) + ".ok").c_str());
-    } while (FindNextFileA(f, &fd));
-    FindClose(f);
-}
-
-static void SpawnWatcher() {
-    SweepStale(GetCurrentProcessId(), g_watchPid);
-    char tmp[MAX_PATH] = {};
-    if (!GetTempPathA(MAX_PATH, tmp)) return;
-    char copy[MAX_PATH] = {};
-    wsprintfA(copy, "%sth%lX_%X.exe", tmp, GetCurrentProcessId(), GetSeed());
-    if (!CopyFileA(OwnExePath().c_str(), copy, FALSE)) return;
-    g_watchPath = copy;
-    std::string cmd = Quoted(g_watchPath) + " --watch " +
-        std::to_string(GetCurrentProcessId()) + " " + Quoted(OwnExePath());
-    STARTUPINFOA si = {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi = {};
-    if (CreateProcessA(copy, (LPSTR)cmd.c_str(), NULL, NULL, FALSE,
-            CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        g_watchPid = pi.dwProcessId;
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    } else {
-        DeleteFileA(copy);
-        g_watchPath.clear();
-    }
-    DeleteFileA(ExitMarker(GetCurrentProcessId()).c_str());
-}
-
-// Graceful exit: mark the pid so a watcher that wins the race does not relaunch,
-// then kill it and drop the temp copy.
-static void StopWatcher() {
-    if (!g_watchPid) return;
-    std::string marker = ExitMarker(GetCurrentProcessId());
-    FILE* m = NULL;
-    if (fopen_s(&m, marker.c_str(), "w") == 0) fclose(m);
-    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, g_watchPid);
-    if (h) {
-        TerminateProcess(h, 0);
-        WaitForSingleObject(h, 1000);
-        CloseHandle(h);
-    }
-    g_watchPid = 0;
-    DeleteFileA(marker.c_str());
-    for (int i = 0; i < 20 && !g_watchPath.empty(); i++) {
-        if (DeleteFileA(g_watchPath.c_str())) g_watchPath.clear();
-        else Sleep(50);
-    }
-}
-// --watch <pid> <path>
-static int RunWatcherMode() {
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!argv) return 0;
-    if (argc < 4) { LocalFree(argv); return 0; }
-    DWORD parent = (DWORD)wcstoul(argv[2], NULL, 10);
-    std::string target = WideToUtf8(argv[3]);
-    LocalFree(argv);
-
-    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, parent);
-    if (!h) return 0;
-    WaitForSingleObject(h, INFINITE);
-    CloseHandle(h);
-
-    std::string marker = ExitMarker(parent);
-    bool graceful = GetFileAttributesA(marker.c_str()) != INVALID_FILE_ATTRIBUTES;
-    DeleteFileA(marker.c_str());
-
-    if (!graceful && !target.empty()) SpawnShort(Quoted(target), target.c_str());
-
-    SpawnShort("cmd /c ping -n 3 127.0.0.1 >nul & del /f /q " +
-        Quoted(OwnExePath()), NULL);
-    return 0;
-}
 static void LoadCfg() {
     char ep[MAX_PATH];
     GetModuleFileNameA(NULL, ep, MAX_PATH);
@@ -925,7 +817,8 @@ static void SendToAI(const std::string& imageB64) {
     InvalidateRect(g_hWnd, NULL, TRUE);
     std::string payload = BuildPayload(imageB64);
     WorkItem* w = new WorkItem{ g_hWnd, payload };
-    CreateThread(NULL, 0, AIThread, w, 0, NULL);
+    HANDLE ht = CreateThread(NULL, 0, AIThread, w, 0, NULL);
+    if (ht) CloseHandle(ht);
 }
 
 static void FillRoundRect(HDC hdc, int x, int y, int w, int h, int r, COLORREF c) {
@@ -1302,6 +1195,13 @@ static LRESULT CALLBACK LLKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
             InvalidateRect(g_hWnd, NULL, TRUE);
             return 1;
         }
+        for (int j = 0; j < BIND_COUNT; j++) {
+            if (j != g_listenIdx && g_binds[j].vk == vk && g_binds[j].mod == hhMod) {
+                g_binds[j].mod = g_binds[g_listenIdx].mod;
+                g_binds[j].vk  = g_binds[g_listenIdx].vk;
+                break;
+            }
+        }
         g_binds[g_listenIdx].mod = hhMod;
         g_binds[g_listenIdx].vk  = vk;
         g_listenIdx = -1;
@@ -1431,8 +1331,6 @@ int RunSelfTest(HWND hw) {
     fprintf(out, "capture while visible: %s\n", shot.empty() ? "FAILED" : "ok");
     if (shot.empty()) fails++;
     fprintf(out, "capture fade skipped (compositor passthrough): %s\n", ExcludeIsPassthrough() ? "yes (good)" : "no");
-    fprintf(out, "watcher copy present: %s\n", g_watchPath.empty() ? "NO (bad)" : "yes (good)");
-    if (g_watchPath.empty()) fails++;
     fprintf(out, "\n%d check(s) failed\n", fails);
     fclose(out);
     return fails;
@@ -1608,7 +1506,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_LBUTTONDOWN: {
-        int x = LOWORD(lp), y = HIWORD(lp);
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         RECT rc;
         GetClientRect(hw, &rc);
 
@@ -1733,7 +1631,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             int px2 = (rc2.right - panelW2) / 2;
             int trackX2 = px2 + 90;
             int trackW2 = panelW2 - 90 - 54;
-            int mx = LOWORD(lp);
+            int mx = GET_X_LPARAM(lp);
             float r = (float)(mx - trackX2) / (float)trackW2;
             if (r < 0) r = 0; if (r > 1) r = 1;
             g_opacity = MIN_OPACITY + (int)(r * (MAX_OPACITY - MIN_OPACITY));
@@ -1763,7 +1661,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         {
-            int mx = LOWORD(lp), my = HIWORD(lp);
+            int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
             RECT rc2;
             GetClientRect(hw, &rc2);
             bool nearR = (mx > rc2.right - 6 && my > TITLE_H);
@@ -1809,11 +1707,10 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == TIH_HOTKEY_ID) ToggleOverlay();
         if (wp == TIH_SCAN_ID) { ShowOverlay(); if (!g_thinking) DoScan(); }
         if (wp == TIH_KILL_ID) {
-            // Hook stays installed until the process dies; removing it here
-            // racing with ExitProcess only ever lost the cleanup.
-            StopWatcher();
+            RemoveKeyHook();
             UnregisterAllHotkeys();
-            ExitProcess(0);
+            RemoveClipboardFormatListener(hw);
+            DestroyWindow(hw);
         }
         if (wp == TIH_NUKE_ID) {
             RemoveKeyHook();
@@ -1826,11 +1723,9 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             std::string folder = (sl != std::string::npos) ? dir.substr(0, sl) : dir;
             std::string ini = folder + "\\config.ini";
 
-            // cmd only: powershell.exe on a command line is a giveaway, and it
-            // takes ~600 ms to spin up. fsutil zeroes the real bytes in place
-            // (a rename-then-delete would leave the originals in the freed
-            // cluster), three passes so a recovering tool sees no MZ header.
-            StopWatcher();
+            // fsutil zeroes the real bytes in place (a rename-then-delete
+            // would leave the originals in the freed cluster), three passes
+            // so a recovering tool sees no MZ header.
 
             std::string files[2] = { std::string(exePath), ini };
             std::string cmd = "cmd /c ping -n 3 127.0.0.1 >nul";
@@ -1931,7 +1826,6 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     bool selfTest = strstr(GetCommandLineA(), "--selftest") != NULL;
-    if (strstr(GetCommandLineA(), "--watch ") != NULL) return RunWatcherMode();
 
     FILE* console = NULL;
     if (selfTest) {
@@ -2000,14 +1894,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
     g_vis = false;
 
-    SpawnWatcher();
-
     MSG msg;
     if (selfTest) {
         int fails = RunSelfTest(g_hWnd);
         if (console) fflush(stdout);
         Sleep(400);
-        StopWatcher();
         return fails;
     }
 
@@ -2016,10 +1907,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         DispatchMessageA(&msg);
     }
 
-    StopWatcher();
-
     RemoveKeyHook();
     UnregisterAllHotkeys();
+    RemoveClipboardFormatListener(g_hWnd);
     DeleteObject(g_brBg);
     DeleteObject(g_brInput);
     DeleteObject(g_fBody);
